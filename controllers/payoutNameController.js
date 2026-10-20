@@ -890,7 +890,7 @@ const getSubaccountInventory = async (req, res) => {
     }
 
     const subaccountId = req.user.id; // From jwt payload
-    const { search } = req.query;
+    const { search, paymentStatus } = req.query;
 
     let filter = {
       status: 'claimed',
@@ -900,11 +900,16 @@ const getSubaccountInventory = async (req, res) => {
     if (search) {
       filter.$or = [
         { name: { $regex: search, $options: 'i' } },
-        { accountNumber: { $regex: search, $options: 'i' } }
+        { accountNumber: { $regex: search, $options: 'i' } },
+        { routingNumber: { $regex: search, $options: 'i' } }
       ];
     }
 
-    const rawClaimedNames = await PayoutName.find(filter).sort({ updatedAt: -1 });
+    if (paymentStatus && paymentStatus !== 'all') {
+      filter.paymentStatus = paymentStatus;
+    }
+
+    const rawClaimedNames = await PayoutName.find(filter).sort({ claimedAt: -1, updatedAt: -1 });
     const claimedNames = await enrichWithPaymentCounts(rawClaimedNames);
 
     res.status(200).json({
@@ -1532,10 +1537,15 @@ const getPayoutNameLogs = async (req, res) => {
       return res.status(404).json({ message: "Payout name not found." });
     }
 
-    // Check authorization: Admin or the client to whom it's allocated/claimed
+    // Check authorization: Admin, client owner, or assigned subaccount
     if (req.user.role !== 'admin') {
       const clientOwnerId = payoutName.allocatedTo?._id?.toString() || payoutName.allocatedTo?.toString();
-      if (clientOwnerId !== req.user.id) {
+      const subaccountOwnerId = payoutName.claimedForSubaccount?._id?.toString() || payoutName.claimedForSubaccount?.toString();
+      if (req.user.role === 'subaccount') {
+        if (subaccountOwnerId !== req.user.id) {
+          return res.status(403).json({ message: "You are not authorized to view logs for this payout name." });
+        }
+      } else if (clientOwnerId !== req.user.id) {
         return res.status(403).json({ message: "You are not authorized to view logs for this payout name." });
       }
     }
