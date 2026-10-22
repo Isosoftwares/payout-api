@@ -88,7 +88,6 @@ const payoutNameSchema = new mongoose.Schema({
     },
     source: { 
       type: String, 
-      enum: ['single', 'upload'], 
       default: null 
     },
     uploadHistoryId: { 
