@@ -53,6 +53,54 @@ const payoutNameSchema = new mongoose.Schema({
     type: Date,
     default: null
   },
+  profileIdentifier: {
+    type: String,
+    default: "",
+    trim: true,
+    index: true
+  },
+  lastPaymentSnapshot: {
+    paymentRecordId: { 
+      type: mongoose.Schema.Types.ObjectId, 
+      ref: 'PaymentRecord', 
+      default: null 
+    },
+    payoutNameLogId: { 
+      type: mongoose.Schema.Types.ObjectId, 
+      ref: 'PayoutNameLog', 
+      default: null 
+    },
+    amount: { 
+      type: Number, 
+      default: null 
+    },
+    paymentDate: { 
+      type: Date, 
+      default: null 
+    },
+    maturityDate: { 
+      type: Date, 
+      default: null 
+    },
+    addedAt: { 
+      type: Date, 
+      default: null 
+    },
+    source: { 
+      type: String, 
+      enum: ['single', 'upload'], 
+      default: null 
+    },
+    uploadHistoryId: { 
+      type: mongoose.Schema.Types.ObjectId, 
+      ref: 'PaymentUploadHistory', 
+      default: null 
+    },
+    isEditable: { 
+      type: Boolean, 
+      default: true 
+    }
+  },
   isBacklog: {
     type: Boolean,
     default: false,

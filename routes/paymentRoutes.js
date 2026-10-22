@@ -7,6 +7,7 @@ const { authenticateToken, isAdmin } = require("../middleware/auth");
 const { 
   uploadPayments, 
   addSinglePayment,
+  updateLastPayment,
   getMaturitySettings, 
   updateMaturitySettings,
   getUploadHistories,
@@ -44,6 +45,7 @@ const upload = multer({
 
 router.post("/upload", authenticateToken, isAdmin, upload.single("file"), uploadPayments);
 router.post("/single", authenticateToken, isAdmin, addSinglePayment);
+router.patch("/update-last-payment", authenticateToken, isAdmin, updateLastPayment);
 router.get("/maturity-settings", authenticateToken, isAdmin, getMaturitySettings);
 router.put("/maturity-settings", authenticateToken, isAdmin, updateMaturitySettings);
 router.get("/upload-histories", authenticateToken, isAdmin, getUploadHistories);

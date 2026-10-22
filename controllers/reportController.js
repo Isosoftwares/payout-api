@@ -104,6 +104,7 @@ const getDailyReport = async (req, res) => {
         { name: { $regex: search, $options: "i" } },
         { accountNumber: { $regex: search, $options: "i" } },
         { routingNumber: { $regex: search, $options: "i" } },
+        { profileIdentifier: { $regex: search, $options: "i" } },
       ];
 
       if (query.$or) {

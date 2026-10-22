@@ -53,6 +53,7 @@ const uploadPayoutNames = async (req, res) => {
       let routingNumber = null;
       let accountNumber = null;
       let rowClientEmail = null;
+      let profileIdentifier = "";
 
       for (const key of keys) {
         const lowerKey = key.trim().toLowerCase();
@@ -60,6 +61,7 @@ const uploadPayoutNames = async (req, res) => {
         else if (lowerKey === "routing number" || lowerKey === "routingnumber") routingNumber = String(row[key]).replace(/^="?/, '').replace(/"?$/, '').trim();
         else if (lowerKey === "account number" || lowerKey === "accountnumber") accountNumber = String(row[key]).replace(/^="?/, '').replace(/"?$/, '').trim();
         else if (lowerKey === "client" || lowerKey === "client email" || lowerKey === "clientemail" || lowerKey === "email") rowClientEmail = String(row[key]).trim();
+        else if (lowerKey === "profile identifier" || lowerKey === "profileidentifier" || lowerKey === "profile_identifier" || lowerKey === "profile id" || lowerKey === "identifier") profileIdentifier = String(row[key]).trim();
       }
 
       if (!name || !routingNumber || !accountNumber) {
@@ -104,6 +106,7 @@ const uploadPayoutNames = async (req, res) => {
           nameLower,
           routingNumber,
           accountNumber,
+          profileIdentifier,
           status,
           allocatedTo,
         });
@@ -208,7 +211,8 @@ const getPayoutNames = async (req, res) => {
       query.$or = [
         { name: { $regex: search, $options: 'i' } },
         { accountNumber: { $regex: search, $options: 'i' } },
-        { routingNumber: { $regex: search, $options: 'i' } }
+        { routingNumber: { $regex: search, $options: 'i' } },
+        { profileIdentifier: { $regex: search, $options: 'i' } }
       ];
     }
     
@@ -681,7 +685,9 @@ const getMyInventory = async (req, res) => {
       andConditions.push({
         $or: [
           { name: { $regex: search, $options: 'i' } },
-          { accountNumber: { $regex: search, $options: 'i' } }
+          { accountNumber: { $regex: search, $options: 'i' } },
+          { routingNumber: { $regex: search, $options: 'i' } },
+          { profileIdentifier: { $regex: search, $options: 'i' } }
         ]
       });
     }
@@ -901,7 +907,8 @@ const getSubaccountInventory = async (req, res) => {
       filter.$or = [
         { name: { $regex: search, $options: 'i' } },
         { accountNumber: { $regex: search, $options: 'i' } },
-        { routingNumber: { $regex: search, $options: 'i' } }
+        { routingNumber: { $regex: search, $options: 'i' } },
+        { profileIdentifier: { $regex: search, $options: 'i' } }
       ];
     }
 
@@ -1246,7 +1253,7 @@ const rejectSpecificNameRequest = async (req, res) => {
 // @access  Private/Admin
 const adminCreateSpecificPayoutName = async (req, res) => {
   try {
-    const { clientId, name, accountNumber, routingNumber, subaccountId } = req.body;
+    const { clientId, name, accountNumber, routingNumber, subaccountId, profileIdentifier } = req.body;
 
     if (!clientId) {
       return res.status(400).json({ message: "Client ID is required" });
@@ -1310,6 +1317,7 @@ const adminCreateSpecificPayoutName = async (req, res) => {
       nameLower,
       routingNumber: trimmedRouting,
       accountNumber: trimmedAccount,
+      profileIdentifier: (profileIdentifier || "").trim(),
       status: "claimed",
       allocatedTo: clientId,
       claimedForSubaccount,
@@ -1625,6 +1633,68 @@ const addPayoutNameLogNarration = async (req, res) => {
   }
 };
 
+// @desc    Update profile identifier for a payout name
+// @route   PATCH /api/payout-names/:id/profile-identifier
+// @access  Private (Admin or allocated Client)
+const updateProfileIdentifier = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { profileIdentifier } = req.body;
+
+    const payoutName = await PayoutName.findById(id);
+    if (!payoutName) {
+      return res.status(404).json({ message: "Payout name not found" });
+    }
+
+    // Role check: Admin can update any; Client can update if allocated to them
+    if (req.user.role !== 'admin') {
+      const isOwner = payoutName.allocatedTo && payoutName.allocatedTo.toString() === req.user.id.toString();
+      if (!isOwner) {
+        return res.status(403).json({ message: "You do not have permission to edit this payout name's profile identifier" });
+      }
+    }
+
+    const trimmedIdentifier = (profileIdentifier || "").trim();
+    const oldIdentifier = payoutName.profileIdentifier || "";
+    payoutName.profileIdentifier = trimmedIdentifier;
+    await payoutName.save();
+
+    // Sync with PaymentRecord ledger if any exist
+    try {
+      const PaymentRecord = require("../models/PaymentRecord");
+      await PaymentRecord.updateMany(
+        { payoutName: payoutName._id },
+        { $set: { profileIdentifier: trimmedIdentifier } }
+      );
+    } catch (syncErr) {
+      console.error("Error syncing profile identifier to PaymentRecords:", syncErr);
+    }
+
+    // Audit log
+    try {
+      await PayoutNameLog.create({
+        payoutName: payoutName._id,
+        action: 'status_change',
+        narration: `Profile identifier ${oldIdentifier ? `changed from "${oldIdentifier}" to "${trimmedIdentifier}"` : `set to "${trimmedIdentifier}"`} by ${req.user.role} (${req.user.email || req.user.username || 'user'})`,
+        performedBy: req.user.id || req.user._id,
+        performedByRole: req.user.role,
+        timestamp: new Date()
+      });
+    } catch (logErr) {
+      console.error("Error logging profile identifier update:", logErr);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: "Profile identifier updated successfully",
+      data: payoutName
+    });
+  } catch (error) {
+    console.error("Error updating profile identifier:", error);
+    return res.status(500).json({ message: "Failed to update profile identifier", error: error.message });
+  }
+};
+
 module.exports = {
   uploadPayoutNames,
   uploadBacklogNames,
@@ -1648,4 +1718,5 @@ module.exports = {
   getPayoutNameLogs,
   addPayoutNameLogNarration,
   getSelfAllocationQuota,
+  updateProfileIdentifier,
 };

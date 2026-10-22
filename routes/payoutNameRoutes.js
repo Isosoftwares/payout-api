@@ -25,6 +25,7 @@ const {
   getPayoutNameLogs,
   addPayoutNameLogNarration,
   getSelfAllocationQuota,
+  updateProfileIdentifier,
 } = require("../controllers/payoutNameController");
 const { authenticateToken, isAdmin, isClient, isAuthenticated } = require("../middleware/auth");
 const fs = require("fs");
@@ -73,6 +74,7 @@ router.delete("/:id", authenticateToken, isAdmin, deletePayoutName);
 // Activity Logs & Narration (Admin and owner Client)
 router.get("/:id/logs", authenticateToken, isAuthenticated, getPayoutNameLogs);
 router.post("/:id/logs/narration", authenticateToken, isAuthenticated, addPayoutNameLogNarration);
+router.patch("/:id/profile-identifier", authenticateToken, isAuthenticated, updateProfileIdentifier);
 
 // Client Routes
 router.get("/self-allocation-quota", authenticateToken, isClient, getSelfAllocationQuota);

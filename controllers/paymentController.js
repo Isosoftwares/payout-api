@@ -346,6 +346,7 @@ const uploadPayments = async (req, res) => {
             nameLower: payoutName.nameLower || payoutName.name.toLowerCase(),
             routingNumber: payoutName.routingNumber || '',
             accountNumber: payoutName.accountNumber || '',
+            profileIdentifier: payoutName.profileIdentifier || '',
             allocatedTo: payoutName.allocatedTo?._id || payoutName.allocatedTo || null,
             claimedForSubaccount: payoutName.claimedForSubaccount?._id || payoutName.claimedForSubaccount || null,
             amount: amount,
@@ -402,7 +403,23 @@ const uploadPayments = async (req, res) => {
         pr.uploadHistoryId = history._id;
       });
       try {
-        await PaymentRecord.insertMany(paymentRecordsToCreate);
+        const createdRecords = await PaymentRecord.insertMany(paymentRecordsToCreate);
+        for (const pr of createdRecords) {
+          await PayoutName.findByIdAndUpdate(pr.payoutName, {
+            $set: {
+              lastPaymentSnapshot: {
+                paymentRecordId: pr._id,
+                amount: pr.amount,
+                paymentDate: pr.paymentReceivedDate,
+                maturityDate: pr.maturityDate,
+                addedAt: new Date(),
+                source: 'upload',
+                uploadHistoryId: history._id,
+                isEditable: true
+              }
+            }
+          });
+        }
       } catch (prErr) {
         console.error('Error inserting PaymentRecords:', prErr);
       }
@@ -915,12 +932,13 @@ const addSinglePayment = async (req, res) => {
     });
 
     // Create PaymentRecord for ledger
-    await PaymentRecord.create({
+    const createdPaymentRecord = await PaymentRecord.create({
       payoutName: payoutName._id,
       name: payoutName.name,
       nameLower: payoutName.nameLower || payoutName.name.toLowerCase(),
       routingNumber: payoutName.routingNumber || '',
       accountNumber: payoutName.accountNumber || '',
+      profileIdentifier: payoutName.profileIdentifier || '',
       allocatedTo: payoutName.allocatedTo?._id || payoutName.allocatedTo || null,
       claimedForSubaccount: payoutName.claimedForSubaccount?._id || payoutName.claimedForSubaccount || null,
       amount: numAmount,
@@ -943,7 +961,7 @@ const addSinglePayment = async (req, res) => {
     }
 
     // Create PaymentUploadHistory so it appears in audit & reversal system
-    await PaymentUploadHistory.create({
+    const historyDoc = await PaymentUploadHistory.create({
       uploadedBy: req.user?._id || req.user?.id,
       fileName: `Manual Entry: ${payoutName.name} ($${numAmount.toFixed(2)})`,
       totalProcessed: 1,
@@ -959,6 +977,22 @@ const addSinglePayment = async (req, res) => {
       }],
       errors: []
     });
+
+    createdPaymentRecord.uploadHistoryId = historyDoc._id;
+    await createdPaymentRecord.save();
+
+    payoutName.lastPaymentSnapshot = {
+      paymentRecordId: createdPaymentRecord._id,
+      payoutNameLogId: newLog._id,
+      amount: numAmount,
+      paymentDate: paymentDate,
+      maturityDate: finalMaturityDate,
+      addedAt: new Date(),
+      source: 'single',
+      uploadHistoryId: historyDoc._id,
+      isEditable: true
+    };
+    await payoutName.save();
 
     // Update Client User metrics and dispatch notifications
     const clientUserId = payoutName.allocatedTo?._id || payoutName.allocatedTo;
@@ -1004,9 +1038,150 @@ const addSinglePayment = async (req, res) => {
   }
 };
 
+// @desc    Update last payment amount or date within the update window (only if paymentStatus === 'received')
+// @route   PATCH /api/payments/update-last-payment
+// @access  Private/Admin
+const updateLastPayment = async (req, res) => {
+  try {
+    const { payoutNameId, amount, paymentDate: dateRaw, maturityDate: maturityRaw } = req.body;
+
+    if (!payoutNameId) {
+      return res.status(400).json({ message: "Payout name ID is required." });
+    }
+
+    const numAmount = parseFloat(String(amount || '').replace(/,/g, '').trim());
+    if (isNaN(numAmount) || numAmount <= 0) {
+      return res.status(400).json({ message: "Please provide a valid payment amount greater than 0." });
+    }
+
+    const payoutName = await PayoutName.findById(payoutNameId);
+    if (!payoutName) {
+      return res.status(404).json({ message: "Payout name not found." });
+    }
+
+    // STRICT CONDITION: Only when paymentStatus is 'received'
+    if (payoutName.paymentStatus !== 'received') {
+      return res.status(400).json({ 
+        message: `Cannot edit last payment: Payout name status is '${payoutName.paymentStatus}'. Edits are only permitted while status is 'received'.` 
+      });
+    }
+
+    // Check lastPaymentSnapshot exists
+    const snapshot = payoutName.lastPaymentSnapshot;
+    if (!snapshot || snapshot.amount == null || !snapshot.isEditable) {
+      return res.status(400).json({ 
+        message: "This payout name does not have an active editable payment snapshot. Only payments added after this feature introduction can be modified." 
+      });
+    }
+
+    const oldAmount = Number(snapshot.amount);
+    const deltaAmount = numAmount - oldAmount;
+
+    // Parse new payment date
+    let newPaymentDate = dateRaw ? parseCalendarDate(dateRaw) : snapshot.paymentDate;
+    if (!newPaymentDate || isNaN(newPaymentDate.getTime())) {
+      newPaymentDate = snapshot.paymentDate || new Date();
+    }
+    newPaymentDate = new Date(Date.UTC(newPaymentDate.getUTCFullYear(), newPaymentDate.getUTCMonth(), newPaymentDate.getUTCDate(), 0, 0, 0, 0));
+
+    // Calculate or parse maturity date
+    let newMaturityDate = null;
+    if (maturityRaw) {
+      newMaturityDate = parseCalendarDate(maturityRaw);
+    }
+    if (!newMaturityDate || isNaN(newMaturityDate.getTime())) {
+      await initializeMaturitySettings();
+      const settings = await MaturitySetting.find();
+      const settingsMap = {};
+      settings.forEach(s => settingsMap[s.dayOfWeek] = s.offsetDays);
+      const dayOfWeek = newPaymentDate.getUTCDay();
+      const offsetDays = settingsMap[dayOfWeek] !== undefined ? settingsMap[dayOfWeek] : 2;
+      newMaturityDate = new Date(newPaymentDate);
+      newMaturityDate.setUTCDate(newMaturityDate.getUTCDate() + offsetDays);
+    } else {
+      newMaturityDate = new Date(Date.UTC(newMaturityDate.getUTCFullYear(), newMaturityDate.getUTCMonth(), newMaturityDate.getUTCDate(), 0, 0, 0, 0));
+    }
+
+    // Update payout name balance and dates
+    payoutName.amount = Math.max(0, (payoutName.amount || 0) + deltaAmount);
+    payoutName.paymentReceivedDate = newPaymentDate;
+    payoutName.maturityDate = newMaturityDate;
+
+    // Update client lifetime totalReceivedUSD
+    if (deltaAmount !== 0 && payoutName.allocatedTo) {
+      await User.findByIdAndUpdate(payoutName.allocatedTo, {
+        $inc: { totalReceivedUSD: deltaAmount }
+      });
+    }
+
+    // Update linked PaymentRecord
+    if (snapshot.paymentRecordId) {
+      await PaymentRecord.findByIdAndUpdate(snapshot.paymentRecordId, {
+        amount: numAmount,
+        paymentReceivedDate: newPaymentDate,
+        maturityDate: newMaturityDate
+      });
+    }
+
+    // Update upload history item if present
+    if (snapshot.uploadHistoryId) {
+      try {
+        await PaymentUploadHistory.updateOne(
+          { _id: snapshot.uploadHistoryId, "items.name": payoutName.name },
+          { 
+            $set: { 
+              "items.$.amount": numAmount.toFixed(2),
+              "items.$.date": newPaymentDate.toISOString().split('T')[0]
+            } 
+          }
+        );
+      } catch (histErr) {
+        console.error("Error updating upload history item:", histErr);
+      }
+    }
+
+    // Update the snapshot itself
+    payoutName.lastPaymentSnapshot.amount = numAmount;
+    payoutName.lastPaymentSnapshot.paymentDate = newPaymentDate;
+    payoutName.lastPaymentSnapshot.maturityDate = newMaturityDate;
+    payoutName.lastPaymentSnapshot.updatedAt = new Date();
+
+    await payoutName.save();
+
+    // Log the update
+    try {
+      await PayoutNameLog.create({
+        payoutName: payoutName._id,
+        action: 'status_change',
+        amount: numAmount,
+        paymentStatus: 'received',
+        paymentDate: newPaymentDate,
+        maturityDate: newMaturityDate,
+        narration: `Last payment updated: Amount $${oldAmount.toFixed(2)} -> $${numAmount.toFixed(2)}, Received Date -> ${newPaymentDate.toISOString().split('T')[0]}`,
+        performedBy: req.user?._id || req.user?.id || null,
+        performedByRole: 'admin',
+        timestamp: new Date()
+      });
+    } catch (logErr) {
+      console.error("Error creating audit log for last payment edit:", logErr);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Last payment updated successfully for '${payoutName.name}'.`,
+      data: payoutName
+    });
+
+  } catch (error) {
+    console.error("Error updating last payment:", error);
+    return res.status(500).json({ message: "Failed to update last payment", error: error.message });
+  }
+};
+
 module.exports = {
   uploadPayments,
   addSinglePayment,
+  updateLastPayment,
   getMaturitySettings,
   updateMaturitySettings,
   getUploadHistories,

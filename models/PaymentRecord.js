@@ -25,6 +25,11 @@ const paymentRecordSchema = new mongoose.Schema(
       type: String,
       default: "",
     },
+    profileIdentifier: {
+      type: String,
+      default: "",
+      index: true,
+    },
     allocatedTo: {
       type: mongoose.Schema.Types.ObjectId,
       ref: "User",

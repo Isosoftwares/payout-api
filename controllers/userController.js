@@ -1031,6 +1031,7 @@ const getClientPaymentHistory = asyncHandler(async (req, res) => {
         { name: { $regex: search, $options: 'i' } },
         { accountNumber: { $regex: search, $options: 'i' } },
         { routingNumber: { $regex: search, $options: 'i' } },
+        { profileIdentifier: { $regex: search, $options: 'i' } },
       ];
     }
     if (status !== 'all') {
@@ -1044,7 +1045,7 @@ const getClientPaymentHistory = asyncHandler(async (req, res) => {
 
     const total = await PaymentRecord.countDocuments(query);
     const records = await PaymentRecord.find(query)
-      .populate('payoutName', 'name accountNumber routingNumber status paymentStatus amount')
+      .populate('payoutName', 'name accountNumber routingNumber status paymentStatus amount profileIdentifier lastPaymentSnapshot')
       .populate('claimedForSubaccount', 'username')
       .sort({ paymentReceivedDate: -1, createdAt: -1 })
       .skip(isExport ? 0 : (page - 1) * limit)
@@ -1085,6 +1086,7 @@ const getClientPaymentHistory = asyncHandler(async (req, res) => {
       name: pn?.name || 'Unknown',
       accountNumber: pn?.accountNumber || '',
       routingNumber: pn?.routingNumber || '',
+      profileIdentifier: pn?.profileIdentifier || '',
       claimedForSubaccount: pn?.claimedForSubaccount || null,
       amount: l.amount || 0,
       paymentReceivedDate: l.paymentDate || l.timestamp,
@@ -1101,7 +1103,8 @@ const getClientPaymentHistory = asyncHandler(async (req, res) => {
     mapped = mapped.filter(r =>
       r.name?.toLowerCase().includes(s) ||
       r.accountNumber?.includes(s) ||
-      r.routingNumber?.includes(s)
+      r.routingNumber?.includes(s) ||
+      r.profileIdentifier?.toLowerCase().includes(s)
     );
   }
 
