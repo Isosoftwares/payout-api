@@ -1695,6 +1695,117 @@ const updateProfileIdentifier = async (req, res) => {
   }
 };
 
+// @desc    Update payout name, routing number, and account number
+// @route   PUT /api/payout-names/:id
+// @access  Private/Admin
+const updatePayoutName = async (req, res) => {
+  try {
+    const { id } = req.params;
+    const { name, routingNumber, accountNumber } = req.body;
+
+    if (!name || !name.trim()) {
+      return res.status(400).json({ message: "Payout name is required." });
+    }
+    if (!routingNumber || !routingNumber.trim()) {
+      return res.status(400).json({ message: "Routing number is required." });
+    }
+    if (!accountNumber || !accountNumber.trim()) {
+      return res.status(400).json({ message: "Account number is required." });
+    }
+
+    const trimmedName = name.trim();
+    const nameLower = trimmedName.toLowerCase();
+    const trimmedRouting = routingNumber.trim();
+    const trimmedAccount = accountNumber.trim();
+
+    const payoutName = await PayoutName.findById(id);
+    if (!payoutName) {
+      return res.status(404).json({ message: "Payout name not found." });
+    }
+
+    // Duplicate check for name (excluding this doc)
+    const dupName = await PayoutName.findOne({
+      nameLower,
+      _id: { $ne: id }
+    });
+    if (dupName) {
+      return res.status(400).json({
+        message: `Payout name '${trimmedName}' already exists in the database. Please provide a unique name.`
+      });
+    }
+
+    // Duplicate check for account number (excluding this doc)
+    const dupAccount = await PayoutName.findOne({
+      accountNumber: trimmedAccount,
+      _id: { $ne: id }
+    });
+    if (dupAccount) {
+      return res.status(400).json({
+        message: `Account number '${trimmedAccount}' is already registered to another payout name.`
+      });
+    }
+
+    const oldName = payoutName.name;
+    const oldRouting = payoutName.routingNumber;
+    const oldAccount = payoutName.accountNumber;
+
+    // Apply updates
+    payoutName.name = trimmedName;
+    payoutName.nameLower = nameLower;
+    payoutName.routingNumber = trimmedRouting;
+    payoutName.accountNumber = trimmedAccount;
+
+    await payoutName.save();
+
+    // Sync with PaymentRecord ledger if any records exist
+    try {
+      const PaymentRecord = require("../models/PaymentRecord");
+      await PaymentRecord.updateMany(
+        { payoutName: payoutName._id },
+        {
+          $set: {
+            name: trimmedName,
+            nameLower,
+            routingNumber: trimmedRouting,
+            accountNumber: trimmedAccount
+          }
+        }
+      );
+    } catch (syncErr) {
+      console.error("Error syncing updated payout name details to PaymentRecords:", syncErr);
+    }
+
+    // Create audit log
+    try {
+      const changes = [];
+      if (oldName !== trimmedName) changes.push(`Name: '${oldName}' -> '${trimmedName}'`);
+      if (oldAccount !== trimmedAccount) changes.push(`Account: '${oldAccount}' -> '${trimmedAccount}'`);
+      if (oldRouting !== trimmedRouting) changes.push(`Routing: '${oldRouting}' -> '${trimmedRouting}'`);
+
+      await PayoutNameLog.create({
+        payoutName: payoutName._id,
+        action: 'status_change',
+        narration: `Payout name details updated (${changes.length > 0 ? changes.join(", ") : "no changes"}) by admin (${req.user.email || req.user.username || 'admin'})`,
+        performedBy: req.user.id || req.user._id,
+        performedByRole: 'admin',
+        timestamp: new Date()
+      });
+    } catch (logErr) {
+      console.error("Error logging payout name update:", logErr);
+    }
+
+    return res.status(200).json({
+      success: true,
+      message: `Payout name '${trimmedName}' updated successfully.`,
+      data: payoutName
+    });
+
+  } catch (error) {
+    console.error("Error updating payout name:", error);
+    return res.status(500).json({ message: "Failed to update payout name", error: error.message });
+  }
+};
+
 module.exports = {
   uploadPayoutNames,
   uploadBacklogNames,
@@ -1719,4 +1830,5 @@ module.exports = {
   addPayoutNameLogNarration,
   getSelfAllocationQuota,
   updateProfileIdentifier,
+  updatePayoutName,
 };

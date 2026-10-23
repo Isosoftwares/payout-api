@@ -26,6 +26,7 @@ const {
   addPayoutNameLogNarration,
   getSelfAllocationQuota,
   updateProfileIdentifier,
+  updatePayoutName,
 } = require("../controllers/payoutNameController");
 const { authenticateToken, isAdmin, isClient, isAuthenticated } = require("../middleware/auth");
 const fs = require("fs");
@@ -64,6 +65,7 @@ router.get("/", authenticateToken, isAdmin, getPayoutNames);
 router.post("/assign", authenticateToken, isAdmin, assignNamesToClient);
 router.post("/unassign", authenticateToken, isAdmin, unassignNamesFromClient);
 router.post("/admin/create-specific", authenticateToken, isAdmin, adminCreateSpecificPayoutName);
+router.put("/:id", authenticateToken, isAdmin, updatePayoutName);
 router.get("/requests", authenticateToken, isAdmin, getAllAllocationRequests);
 router.put("/requests/:id", authenticateToken, isAdmin, updateAllocationRequest);
 router.get("/specific-requests", authenticateToken, isAdmin, getAllSpecificNameRequests);
