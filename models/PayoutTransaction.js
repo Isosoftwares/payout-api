@@ -15,6 +15,17 @@ const payoutTransactionSchema = new mongoose.Schema({
     type: mongoose.Schema.Types.ObjectId,
     ref: "PayoutName"
   }],
+  payoutItems: [{
+    payoutName: {
+      type: mongoose.Schema.Types.ObjectId,
+      ref: "PayoutName"
+    },
+    name: String,
+    accountNumber: String,
+    amountUSD: Number,
+    paymentReceivedDate: Date,
+    maturityDate: Date,
+  }],
   grossAmountUSD: {
     type: Number,
     required: true

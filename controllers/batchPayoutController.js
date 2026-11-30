@@ -141,10 +141,20 @@ const executeBatchPayout = async (req, res) => {
     const totalProfitUSD = feeAmountUSD + spreadProfitUSD;
 
     // Create Transaction
+    const payoutItems = names.map(n => ({
+      payoutName: n._id,
+      name: n.name,
+      accountNumber: n.accountNumber,
+      amountUSD: n.amount || 0,
+      paymentReceivedDate: n.paymentReceivedDate || null,
+      maturityDate: n.maturityDate || null,
+    }));
+
     const transaction = await PayoutTransaction.create({
       clientId,
       adminId,
       payoutNames: payoutNameIds,
+      payoutItems,
       grossAmountUSD,
       feePercentage,
       feeAmountUSD,
@@ -239,19 +249,130 @@ const executeBatchPayout = async (req, res) => {
 
 const getAllTransactions = async (req, res) => {
   try {
-    const limit = req.query.limit === 'all' ? 0 : parseInt(req.query.limit) || 100;
-    const query = PayoutTransaction.find({})
+    const { adminId, clientId, startDate, endDate, search, sortBy = 'date_desc' } = req.query;
+    const isPaginated = req.query.page !== undefined;
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = req.query.limit === 'all' ? 0 : parseInt(req.query.limit, 10) || (isPaginated ? 25 : 100);
+
+    const filter = {};
+    if (adminId && adminId !== 'all') {
+      filter.adminId = adminId;
+    }
+    if (clientId && clientId !== 'all') {
+      filter.clientId = clientId;
+    }
+    if (startDate || endDate) {
+      filter.createdAt = {};
+      if (startDate) {
+        filter.createdAt.$gte = new Date(`${startDate}T00:00:00.000Z`);
+      }
+      if (endDate) {
+        filter.createdAt.$lte = new Date(`${endDate}T23:59:59.999Z`);
+      }
+    }
+    if (search && search.trim()) {
+      const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      filter.referenceId = { $regex: escaped, $options: 'i' };
+    }
+
+    const dbSort = sortBy === 'date_asc' ? { createdAt: 1 } : { createdAt: -1 };
+    const isClientSort = sortBy === 'client_asc' || sortBy === 'client_desc';
+
+    const query = PayoutTransaction.find(filter)
       .populate('clientId', 'profile.firstName profile.lastName email')
       .populate('adminId', 'firstName lastName email')
-      .sort({ createdAt: -1 });
-      
-    if (limit > 0) {
+      .populate('payoutNames', 'name amount accountNumber')
+      .sort(dbSort);
+
+    if (!isPaginated && !isClientSort && limit > 0) {
       query.limit(limit);
     }
-    
-    const transactions = await query.exec();
-      
-    res.status(200).json({ success: true, data: transactions });
+
+    let transactions = await query.exec();
+
+    if (isClientSort) {
+      const dir = sortBy === 'client_asc' ? 1 : -1;
+      transactions.sort((a, b) => {
+        const nameA = `${a.clientId?.profile?.firstName || ''} ${a.clientId?.profile?.lastName || ''} ${a.clientId?.email || ''}`.trim().toLowerCase();
+        const nameB = `${b.clientId?.profile?.firstName || ''} ${b.clientId?.profile?.lastName || ''} ${b.clientId?.email || ''}`.trim().toLowerCase();
+        if (nameA < nameB) return -1 * dir;
+        if (nameA > nameB) return 1 * dir;
+        return new Date(b.createdAt) - new Date(a.createdAt);
+      });
+    }
+
+    if (!isPaginated) {
+      if (isClientSort && limit > 0) {
+        transactions = transactions.slice(0, limit);
+      }
+      return res.status(200).json({ success: true, data: transactions });
+    }
+
+    const total = transactions.length;
+    const summary = transactions.reduce(
+      (acc, tx) => {
+        acc.totalGrossUSD += tx.grossAmountUSD || 0;
+        acc.totalFeeUSD += tx.feeAmountUSD || 0;
+        acc.totalNetUSD += tx.netAmountUSD || 0;
+        acc.totalProfitUSD += tx.totalProfitUSD || 0;
+        return acc;
+      },
+      { totalGrossUSD: 0, totalFeeUSD: 0, totalNetUSD: 0, totalProfitUSD: 0 }
+    );
+
+    const pages = limit > 0 ? Math.max(1, Math.ceil(total / limit)) : 1;
+    const pagedData = limit > 0 ? transactions.slice((page - 1) * limit, page * limit) : transactions;
+
+    // For historical transactions without payoutItems, reconstruct per-name paid amounts from PaymentRecord
+    const missingItemTxIds = pagedData
+      .filter((tx) => !tx.payoutItems || tx.payoutItems.length === 0)
+      .map((tx) => tx._id);
+
+    const recordsByTx = new Map();
+    if (missingItemTxIds.length > 0) {
+      const linkedRecords = await PaymentRecord.find({
+        payoutTransactionId: { $in: missingItemTxIds },
+        isReversed: false,
+      }).select('payoutTransactionId payoutName name accountNumber amount paymentReceivedDate maturityDate');
+
+      for (const rec of linkedRecords) {
+        const txKey = String(rec.payoutTransactionId);
+        if (!recordsByTx.has(txKey)) recordsByTx.set(txKey, new Map());
+        const byName = recordsByTx.get(txKey);
+        const nameKey = String(rec.payoutName);
+        if (!byName.has(nameKey)) {
+          byName.set(nameKey, {
+            payoutName: rec.payoutName,
+            name: rec.name,
+            accountNumber: rec.accountNumber,
+            amountUSD: 0,
+            paymentReceivedDate: rec.paymentReceivedDate,
+            maturityDate: rec.maturityDate,
+          });
+        }
+        byName.get(nameKey).amountUSD += rec.amount || 0;
+      }
+    }
+
+    const enrichedData = pagedData.map((tx) => {
+      const obj = tx.toObject();
+      if (!obj.payoutItems || obj.payoutItems.length === 0) {
+        const fromRecords = recordsByTx.get(String(tx._id));
+        if (fromRecords && fromRecords.size > 0) {
+          obj.payoutItems = Array.from(fromRecords.values());
+        }
+      }
+      return obj;
+    });
+
+    res.status(200).json({
+      success: true,
+      data: enrichedData,
+      total,
+      page,
+      pages,
+      summary,
+    });
   } catch (error) {
     res.status(500).json({ message: "Server error", error: error.message });
   }
