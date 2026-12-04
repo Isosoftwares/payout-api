@@ -1,5 +1,6 @@
 const PayoutName = require('./models/PayoutName');
 const PayoutNameLog = require('./models/PayoutNameLog');
+const PaymentRecord = require('./models/PaymentRecord');
 
 // Run maturity check
 const checkMaturity = async () => {
@@ -41,6 +42,16 @@ const checkMaturity = async () => {
     } else {
       console.log("[Cron] No payout names to mark as matured.");
     }
+
+    // Keep PaymentRecord.paymentStatus in sync for any unpaid records past maturityDate
+    await PaymentRecord.updateMany(
+      {
+        isReversed: false,
+        paymentStatus: 'received',
+        maturityDate: { $lte: today },
+      },
+      { $set: { paymentStatus: 'matured' } }
+    );
   } catch (error) {
     console.error("[Cron] Error checking maturity:", error);
   }

@@ -238,16 +238,30 @@ const buildMaturedReceivedFilter = async (queryParams, statusOverride = null) =>
   const andConditions = [];
   const filter = { isReversed: false };
 
+  const maturityEnd = new Date(Math.min(dateRange.$lte.getTime(), now.getTime()));
+  const maturedCondition = {
+    $or: [
+      { paymentStatus: "matured", maturityDate: dateRange },
+      {
+        paymentStatus: "received",
+        maturityDate: { $gte: dateRange.$gte, $lte: maturityEnd },
+      },
+    ],
+  };
+
+  const receivedCondition = {
+    paymentStatus: "received",
+    paymentReceivedDate: dateRange,
+    $or: [{ maturityDate: null }, { maturityDate: { $gt: now } }],
+  };
+
   if (effectiveStatus === "received") {
-    andConditions.push({ paymentStatus: "received", paymentReceivedDate: dateRange });
+    andConditions.push(receivedCondition);
   } else if (effectiveStatus === "matured") {
-    andConditions.push({ paymentStatus: "matured", maturityDate: dateRange });
+    andConditions.push(maturedCondition);
   } else {
     andConditions.push({
-      $or: [
-        { paymentStatus: "received", paymentReceivedDate: dateRange },
-        { paymentStatus: "matured", maturityDate: dateRange },
-      ],
+      $or: [maturedCondition, receivedCondition],
     });
   }
 
@@ -323,11 +337,35 @@ const getMaturedReceivedTotals = async (req, res) => {
       "all"
     );
 
+    const now = new Date();
     const grouped = await PaymentRecord.aggregate([
       { $match: filter },
       {
+        $project: {
+          amount: 1,
+          effectiveStatus: {
+            $cond: [
+              {
+                $or: [
+                  { $eq: ["$paymentStatus", "matured"] },
+                  {
+                    $and: [
+                      { $eq: ["$paymentStatus", "received"] },
+                      { $ne: ["$maturityDate", null] },
+                      { $lte: ["$maturityDate", now] },
+                    ],
+                  },
+                ],
+              },
+              "matured",
+              "received",
+            ],
+          },
+        },
+      },
+      {
         $group: {
-          _id: "$paymentStatus",
+          _id: "$effectiveStatus",
           count: { $sum: 1 },
           totalAmount: { $sum: "$amount" },
         },
@@ -354,10 +392,6 @@ const getMaturedReceivedTotals = async (req, res) => {
         endDate: effectiveEnd,
         matured,
         received,
-        combined: {
-          count: matured.count + received.count,
-          totalAmount: matured.totalAmount + received.totalAmount,
-        },
       },
     });
   } catch (error) {
@@ -393,7 +427,19 @@ const getMaturedReceivedRecords = async (req, res) => {
       query.skip((page - 1) * limit).limit(limit);
     }
 
-    const records = await query.exec();
+    const rawRecords = await query.exec();
+    const now = new Date();
+    const records = rawRecords.map((rec) => {
+      const obj = rec.toObject();
+      if (
+        obj.paymentStatus === "received" &&
+        obj.maturityDate &&
+        new Date(obj.maturityDate) <= now
+      ) {
+        obj.paymentStatus = "matured";
+      }
+      return obj;
+    });
 
     res.status(200).json({
       success: true,
