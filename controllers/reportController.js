@@ -1,6 +1,7 @@
 const mongoose = require("mongoose");
 const PayoutName = require("../models/PayoutName");
 const PayoutNameLog = require("../models/PayoutNameLog");
+const PaymentRecord = require("../models/PaymentRecord");
 const User = require("../models/User");
 const Subaccount = require("../models/Subaccount");
 
@@ -204,6 +205,217 @@ const getDailyReport = async (req, res) => {
   }
 };
 
+// Shared filter builder for matured & received PaymentRecord queries
+// Automatically ties date field to status:
+// - received -> paymentReceivedDate
+// - matured  -> maturityDate
+const buildMaturedReceivedFilter = async (queryParams, statusOverride = null) => {
+  const {
+    adminId = "all",
+    clientId = "all",
+    startDate,
+    endDate,
+    paymentStatus = "all",
+    search = "",
+  } = queryParams;
+
+  const effectiveStatus = statusOverride ?? paymentStatus;
+
+  const now = new Date();
+  const defaultStart = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1))
+    .toISOString()
+    .split("T")[0];
+  const defaultEnd = now.toISOString().split("T")[0];
+
+  const effectiveStart = startDate || defaultStart;
+  const effectiveEnd = endDate || defaultEnd;
+
+  const dateRange = {
+    $gte: new Date(`${effectiveStart}T00:00:00.000Z`),
+    $lte: new Date(`${effectiveEnd}T23:59:59.999Z`),
+  };
+
+  const andConditions = [];
+  const filter = { isReversed: false };
+
+  if (effectiveStatus === "received") {
+    andConditions.push({ paymentStatus: "received", paymentReceivedDate: dateRange });
+  } else if (effectiveStatus === "matured") {
+    andConditions.push({ paymentStatus: "matured", maturityDate: dateRange });
+  } else {
+    andConditions.push({
+      $or: [
+        { paymentStatus: "received", paymentReceivedDate: dateRange },
+        { paymentStatus: "matured", maturityDate: dateRange },
+      ],
+    });
+  }
+
+  const toObjectIds = (ids) =>
+    ids
+      .filter((id) => mongoose.Types.ObjectId.isValid(id))
+      .map((id) => new mongoose.Types.ObjectId(id));
+
+  if (clientId && clientId !== "all") {
+    const clientObjIds = toObjectIds([clientId]);
+    if (clientObjIds.length === 0) {
+      return { filter: { _id: null }, effectiveStart, effectiveEnd };
+    }
+    const subaccounts = await Subaccount.find({ clientId: { $in: clientObjIds } }).select("_id");
+    const subIds = subaccounts.map((s) => s._id);
+    if (subIds.length > 0) {
+      andConditions.push({
+        $or: [
+          { allocatedTo: { $in: clientObjIds } },
+          { claimedForSubaccount: { $in: subIds } },
+        ],
+      });
+    } else {
+      filter.allocatedTo = { $in: clientObjIds };
+    }
+  } else if (adminId && adminId !== "all") {
+    const adminClients = await User.find({ role: "client", createdBy: adminId }).select("_id");
+    const clientObjIds = adminClients.map((c) => c._id);
+    if (clientObjIds.length === 0) {
+      return { filter: { _id: null }, effectiveStart, effectiveEnd };
+    }
+    const subaccounts = await Subaccount.find({ clientId: { $in: clientObjIds } }).select("_id");
+    const subIds = subaccounts.map((s) => s._id);
+    if (subIds.length > 0) {
+      andConditions.push({
+        $or: [
+          { allocatedTo: { $in: clientObjIds } },
+          { claimedForSubaccount: { $in: subIds } },
+        ],
+      });
+    } else {
+      filter.allocatedTo = { $in: clientObjIds };
+    }
+  }
+
+  if (search && search.trim()) {
+    const escaped = search.trim().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const regex = { $regex: escaped, $options: "i" };
+    andConditions.push({
+      $or: [
+        { name: regex },
+        { accountNumber: regex },
+        { routingNumber: regex },
+        { profileIdentifier: regex },
+      ],
+    });
+  }
+
+  if (andConditions.length > 0) {
+    filter.$and = andConditions;
+  }
+
+  return { filter, effectiveStart, effectiveEnd };
+};
+
+// @desc    Get totals of matured and received payment records
+// @route   GET /api/reports/matured-received/totals
+// @access  Private/Admin
+const getMaturedReceivedTotals = async (req, res) => {
+  try {
+    const { filter, effectiveStart, effectiveEnd } = await buildMaturedReceivedFilter(
+      req.query,
+      "all"
+    );
+
+    const grouped = await PaymentRecord.aggregate([
+      { $match: filter },
+      {
+        $group: {
+          _id: "$paymentStatus",
+          count: { $sum: 1 },
+          totalAmount: { $sum: "$amount" },
+        },
+      },
+    ]);
+
+    const matured = { count: 0, totalAmount: 0 };
+    const received = { count: 0, totalAmount: 0 };
+
+    for (const row of grouped) {
+      if (row._id === "matured") {
+        matured.count = row.count;
+        matured.totalAmount = row.totalAmount;
+      } else if (row._id === "received") {
+        received.count = row.count;
+        received.totalAmount = row.totalAmount;
+      }
+    }
+
+    res.status(200).json({
+      success: true,
+      data: {
+        startDate: effectiveStart,
+        endDate: effectiveEnd,
+        matured,
+        received,
+        combined: {
+          count: matured.count + received.count,
+          totalAmount: matured.totalAmount + received.totalAmount,
+        },
+      },
+    });
+  } catch (error) {
+    console.error("Matured/Received totals error:", error);
+    res.status(500).json({
+      message: "Server error generating matured and received totals",
+      error: error.message,
+    });
+  }
+};
+
+// @desc    Get paginated matured and received payment records
+// @route   GET /api/reports/matured-received/records
+// @access  Private/Admin
+const getMaturedReceivedRecords = async (req, res) => {
+  try {
+    const { paymentStatus = "all" } = req.query;
+    const isAll = req.query.limit === "all";
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = isAll ? 0 : Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 25));
+
+    const { filter } = await buildMaturedReceivedFilter(req.query);
+    const sortField = paymentStatus === "matured" ? "maturityDate" : "paymentReceivedDate";
+
+    const total = await PaymentRecord.countDocuments(filter);
+
+    const query = PaymentRecord.find(filter)
+      .populate("allocatedTo", "profile.firstName profile.lastName email")
+      .populate("claimedForSubaccount", "name")
+      .sort({ [sortField]: -1, createdAt: -1 });
+
+    if (!isAll) {
+      query.skip((page - 1) * limit).limit(limit);
+    }
+
+    const records = await query.exec();
+
+    res.status(200).json({
+      success: true,
+      data: {
+        records,
+        total,
+        page: isAll ? 1 : page,
+        limit: isAll ? total : limit,
+        pages: isAll ? 1 : Math.max(1, Math.ceil(total / limit)),
+      },
+    });
+  } catch (error) {
+    console.error("Matured/Received records error:", error);
+    res.status(500).json({
+      message: "Server error fetching matured and received records",
+      error: error.message,
+    });
+  }
+};
+
 module.exports = {
   getDailyReport,
+  getMaturedReceivedTotals,
+  getMaturedReceivedRecords,
 };
