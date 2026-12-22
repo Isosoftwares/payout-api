@@ -205,7 +205,10 @@ const getDailyReport = async (req, res) => {
   }
 };
 
-// Shared filter builder for matured & received PaymentRecord queries
+// Shared filter builder for matured & received queries
+// Supports two views:
+// - names   -> PayoutName (default; 1 accumulated row per payout name)
+// - records -> PaymentRecord (individual payment upload logs)
 // Automatically ties date field to status:
 // - received -> paymentReceivedDate
 // - matured  -> maturityDate
@@ -217,8 +220,10 @@ const buildMaturedReceivedFilter = async (queryParams, statusOverride = null) =>
     endDate,
     paymentStatus = "all",
     search = "",
+    view = "names",
   } = queryParams;
 
+  const normalizedView = view === "records" ? "records" : "names";
   const effectiveStatus = statusOverride ?? paymentStatus;
 
   const now = new Date();
@@ -236,7 +241,7 @@ const buildMaturedReceivedFilter = async (queryParams, statusOverride = null) =>
   };
 
   const andConditions = [];
-  const filter = { isReversed: false };
+  const filter = normalizedView === "records" ? { isReversed: false } : {};
 
   const maturityEnd = new Date(Math.min(dateRange.$lte.getTime(), now.getTime()));
   const maturedCondition = {
@@ -273,7 +278,7 @@ const buildMaturedReceivedFilter = async (queryParams, statusOverride = null) =>
   if (clientId && clientId !== "all") {
     const clientObjIds = toObjectIds([clientId]);
     if (clientObjIds.length === 0) {
-      return { filter: { _id: null }, effectiveStart, effectiveEnd };
+      return { filter: { _id: null }, effectiveStart, effectiveEnd, view: normalizedView };
     }
     const subaccounts = await Subaccount.find({ clientId: { $in: clientObjIds } }).select("_id");
     const subIds = subaccounts.map((s) => s._id);
@@ -291,7 +296,7 @@ const buildMaturedReceivedFilter = async (queryParams, statusOverride = null) =>
     const adminClients = await User.find({ role: "client", createdBy: adminId }).select("_id");
     const clientObjIds = adminClients.map((c) => c._id);
     if (clientObjIds.length === 0) {
-      return { filter: { _id: null }, effectiveStart, effectiveEnd };
+      return { filter: { _id: null }, effectiveStart, effectiveEnd, view: normalizedView };
     }
     const subaccounts = await Subaccount.find({ clientId: { $in: clientObjIds } }).select("_id");
     const subIds = subaccounts.map((s) => s._id);
@@ -324,21 +329,22 @@ const buildMaturedReceivedFilter = async (queryParams, statusOverride = null) =>
     filter.$and = andConditions;
   }
 
-  return { filter, effectiveStart, effectiveEnd };
+  return { filter, effectiveStart, effectiveEnd, view: normalizedView };
 };
 
-// @desc    Get totals of matured and received payment records
+// @desc    Get totals of matured and received payout names or payment records
 // @route   GET /api/reports/matured-received/totals
 // @access  Private/Admin
 const getMaturedReceivedTotals = async (req, res) => {
   try {
-    const { filter, effectiveStart, effectiveEnd } = await buildMaturedReceivedFilter(
+    const { filter, effectiveStart, effectiveEnd, view } = await buildMaturedReceivedFilter(
       req.query,
       "all"
     );
 
+    const Model = view === "records" ? PaymentRecord : PayoutName;
     const now = new Date();
-    const grouped = await PaymentRecord.aggregate([
+    const grouped = await Model.aggregate([
       { $match: filter },
       {
         $project: {
@@ -378,16 +384,17 @@ const getMaturedReceivedTotals = async (req, res) => {
     for (const row of grouped) {
       if (row._id === "matured") {
         matured.count = row.count;
-        matured.totalAmount = row.totalAmount;
+        matured.totalAmount = Math.round((row.totalAmount || 0) * 100) / 100;
       } else if (row._id === "received") {
         received.count = row.count;
-        received.totalAmount = row.totalAmount;
+        received.totalAmount = Math.round((row.totalAmount || 0) * 100) / 100;
       }
     }
 
     res.status(200).json({
       success: true,
       data: {
+        view,
         startDate: effectiveStart,
         endDate: effectiveEnd,
         matured,
@@ -403,7 +410,7 @@ const getMaturedReceivedTotals = async (req, res) => {
   }
 };
 
-// @desc    Get paginated matured and received payment records
+// @desc    Get paginated matured and received payout names or payment records
 // @route   GET /api/reports/matured-received/records
 // @access  Private/Admin
 const getMaturedReceivedRecords = async (req, res) => {
@@ -413,14 +420,15 @@ const getMaturedReceivedRecords = async (req, res) => {
     const page = Math.max(1, parseInt(req.query.page, 10) || 1);
     const limit = isAll ? 0 : Math.min(200, Math.max(1, parseInt(req.query.limit, 10) || 25));
 
-    const { filter } = await buildMaturedReceivedFilter(req.query);
+    const { filter, view } = await buildMaturedReceivedFilter(req.query);
+    const Model = view === "records" ? PaymentRecord : PayoutName;
     const sortField = paymentStatus === "matured" ? "maturityDate" : "paymentReceivedDate";
 
-    const total = await PaymentRecord.countDocuments(filter);
+    const total = await Model.countDocuments(filter);
 
-    const query = PaymentRecord.find(filter)
+    const query = Model.find(filter)
       .populate("allocatedTo", "profile.firstName profile.lastName email")
-      .populate("claimedForSubaccount", "name")
+      .populate("claimedForSubaccount", "username")
       .sort({ [sortField]: -1, createdAt: -1 });
 
     if (!isAll) {
@@ -429,6 +437,30 @@ const getMaturedReceivedRecords = async (req, res) => {
 
     const rawRecords = await query.exec();
     const now = new Date();
+
+    let countMap = {};
+    if (view === "names" && rawRecords.length > 0) {
+      const pageIds = rawRecords.map((rec) => rec._id);
+      const recordCounts = await PaymentRecord.aggregate([
+        {
+          $match: {
+            payoutName: { $in: pageIds },
+            isReversed: false,
+            paymentStatus: { $ne: "paid" },
+          },
+        },
+        {
+          $group: {
+            _id: "$payoutName",
+            count: { $sum: 1 },
+          },
+        },
+      ]);
+      for (const row of recordCounts) {
+        countMap[String(row._id)] = row.count;
+      }
+    }
+
     const records = rawRecords.map((rec) => {
       const obj = rec.toObject();
       if (
@@ -438,12 +470,16 @@ const getMaturedReceivedRecords = async (req, res) => {
       ) {
         obj.paymentStatus = "matured";
       }
+      if (view === "names") {
+        obj.unpaidRecordCount = countMap[String(obj._id)] || 0;
+      }
       return obj;
     });
 
     res.status(200).json({
       success: true,
       data: {
+        view,
         records,
         total,
         page: isAll ? 1 : page,
